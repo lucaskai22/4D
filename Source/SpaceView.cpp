@@ -1,6 +1,5 @@
 #include "SpaceView.h"
 #include <algorithm>
-#include <cstring>
 
 using space::Vec3;
 
@@ -13,33 +12,63 @@ namespace
         return juce::Font (juce::FontOptions (height, bold ? juce::Font::bold : juce::Font::plain));
     }
 
-    juce::String dbString (float db)
+    juce::String freqString (float f)
     {
-        return db <= -59.9f ? juce::String ("-inf") : juce::String (db, 1) + " dB";
+        if (f >= 1000.0f)
+            return juce::String (f / 1000.0f, f >= 10000.0f ? 0 : 1) + " kHz";
+        return juce::String (juce::roundToInt (f)) + " Hz";
     }
 
-    void drawTag (juce::Graphics& g, const juce::String& text, float cx, float y, float h, juce::Colour c, bool bold = false)
+    juce::String panString (float p)
+    {
+        const int pct = juce::roundToInt (std::abs (p) * 100.0f);
+        if (pct < 3)
+            return "Center";
+        return (p < 0.0f ? juce::String ("L ") : juce::String ("R ")) + juce::String (pct) + "%";
+    }
+
+    juce::Colour bandColour (int mode, float y01, float coh, float corr)
+    {
+        switch (mode)
+        {
+            case 1:  return juce::Colour::fromHSV (0.50f + 0.42f * (1.0f - coh), 0.75f, 1.0f, 1.0f);
+            case 2:  return juce::Colour::fromHSV (0.36f * juce::jlimit (0.0f, 1.0f, (corr + 1.0f) / 1.3f), 0.80f, 1.0f, 1.0f);
+            default: return juce::Colour::fromHSV (0.80f * y01, 0.72f, 1.0f, 1.0f);
+        }
+    }
+
+    // text with a soft shadow; j = left / right / centred horizontally, always vertically centred on y
+    void drawLabel (juce::Graphics& g, const juce::String& text, float x, float y, float h,
+                    juce::Colour c, juce::Justification j, bool bold = false)
     {
         g.setFont (fontOf (h, bold));
-        const juce::Rectangle<float> r (cx - 90.0f, y, 180.0f, h + 4.0f);
-        g.setColour (juce::Colours::black.withAlpha (0.65f));
-        g.drawText (text, r.translated (1.0f, 1.0f), juce::Justification::centredTop, false);
+        const float w = 120.0f;
+        float x0 = x - w * 0.5f;
+        if (j.testFlags (juce::Justification::left))        x0 = x;
+        else if (j.testFlags (juce::Justification::right))  x0 = x - w;
+
+        const juce::Rectangle<float> r (x0, y - (h + 4.0f) * 0.5f, w, h + 4.0f);
+        g.setColour (juce::Colours::black.withAlpha (0.6f));
+        g.drawText (text, r.translated (1.0f, 1.0f), j, false);
         g.setColour (c);
-        g.drawText (text, r, juce::Justification::centredTop, false);
+        g.drawText (text, r, j, false);
     }
 }
 
 //==============================================================================
 SpaceView::SpaceView (ThreeDSpaceProcessor& p) : proc (p)
 {
+    gainParam  = proc.apvts.getRawParameterValue ("gain");
+    floorParam = proc.apvts.getRawParameterValue ("floor");
+
     camTop.ortho = true;    camTop.elev = space::pi * 0.5f;
     camFront.ortho = true;  camFront.elev = 0.0f;
     cam3D.ortho = false;
 
-    cam3D.yaw    = proc.getUiFloat ("camYaw", 0.55f);
-    cam3D.elev   = proc.getUiFloat ("camElev", 0.5f);
-    cam3D.zoom   = proc.getUiFloat ("zoom3D", 1.0f);
-    camTop.zoom  = proc.getUiFloat ("zoomTop", 1.0f);
+    cam3D.yaw     = proc.getUiFloat ("camYaw", 0.6f);
+    cam3D.elev    = proc.getUiFloat ("camElev", 0.45f);
+    cam3D.zoom    = proc.getUiFloat ("zoom3D", 1.0f);
+    camTop.zoom   = proc.getUiFloat ("zoomTop", 1.0f);
     camFront.zoom = proc.getUiFloat ("zoomFront", 1.0f);
 
     setOpaque (true);
@@ -63,19 +92,18 @@ void SpaceView::saveCameras()
 
 void SpaceView::readSettings()
 {
-    viewMode       = (ViewMode) juce::jlimit (0, 3, proc.getUiInt ("viewMode", 3));
-    showLabels     = proc.getUiInt ("showLabels", 1) != 0;
-    showLevels     = proc.getUiInt ("showLevels", 1) != 0;
-    showLinks      = proc.getUiInt ("showLinks", 1) != 0;
-    showTrails     = proc.getUiInt ("showTrails", 1) != 0;
-    autoRotate     = proc.getUiInt ("autoRotate", 0) != 0;
-    levelFromFader = proc.getUiInt ("levelFader", 0) != 0;
+    viewMode   = (ViewMode) juce::jlimit (0, 3, proc.getUiInt ("viewMode", 3));
+    showSpine  = proc.getUiInt ("showSpine", 1) != 0;
+    showTrails = proc.getUiInt ("showTrails", 1) != 0;
+    showLabels = proc.getUiInt ("showLabels", 1) != 0;
+    autoRotate = proc.getUiInt ("autoRotate", 0) != 0;
+    colorMode  = juce::jlimit (0, 2, proc.getUiInt ("colorMode", 0));
 }
 
 void SpaceView::timerCallback()
 {
     readSettings();
-    refreshNodes();
+    refresh();
 
     if (autoRotate && ! orbiting && (viewMode == ViewMode::perspective || viewMode == ViewMode::split))
         cam3D.yaw += 0.004f;
@@ -83,89 +111,40 @@ void SpaceView::timerCallback()
     repaint();
 }
 
-void SpaceView::refreshNodes()
+void SpaceView::refresh()
 {
-    auto& reg = space::SharedRegistry::get();
-    const auto now = juce::Time::currentTimeMillis();
-    const int self = proc.getSelfSlotIndex();
-    const int mask = proc.getUiInt ("groupMask", 255);
+    proc.getSnapshot (snap);
 
-    nodes.clear();
+    const float gain = gainParam->load();
+    const float floorDb = std::min (-10.0f, floorParam->load());
+    float maxN = 0.0f;
 
-    for (int i = 0; i < space::SharedRegistry::maxSlots; ++i)
+    for (int i = 0; i < N; ++i)
     {
-        auto* s = reg.at (i);
+        const auto u = (size_t) i;
+        BandPoint& b = bands[u];
 
-        if (! space::SharedRegistry::isAlive (*s, now))
-        {
-            smooth[(size_t) i] = 0.0f;
-            trails[(size_t) i].clear();
-            continue;
-        }
+        b.level = snap.level[u];
+        b.freq  = proc.getBandFreq (i);
+        b.y01   = space::freqToY01 (b.freq);
+        b.n     = juce::jlimit (0.0f, 1.0f, (b.level + gain - floorDb) / (-floorDb));
+        b.pan   = juce::jlimit (-1.0f, 1.0f, snap.pan[u]);
+        b.coh   = juce::jlimit (0.0f, 1.0f, snap.coh[u]);
+        b.corr  = juce::jlimit (-1.0f, 1.0f, snap.corr[u]);
 
-        Node n;
-        n.slot    = i;
-        n.isSelf  = (i == self);
-
-        char buf[sizeof (s->name)];
-        std::memcpy (buf, s->name, sizeof (buf));
-        buf[sizeof (buf) - 1] = 0;
-        n.name = juce::String::fromUTF8 (buf);
-        if (n.name.isEmpty())
-            n.name = "Node " + juce::String (i + 1);
-
-        n.group   = juce::jlimit (0, 7, (int) s->group.load());
-        n.muted   = s->muted.load() != 0;
-        n.peakL   = s->peakL.load();
-        n.peakR   = s->peakR.load();
-        n.rms     = s->rms.load();
-        n.faderDb = s->faderDb.load();
-        n.az      = s->azimuth.load();
-        n.el      = s->elevation.load();
-        n.dist    = s->distance.load();
-        n.visible = (mask & (1 << n.group)) != 0;
-
-        if (i == dragSlot)      // keep the dragged node under the mouse until the node confirms it
-        {
-            n.az = dragAz;
-            n.el = dragEl;
-            n.dist = dragDist;
-        }
-
-        n.pos = space::fromSpherical (n.az, n.el, n.dist);
-
-        n.levelDb = levelFromFader ? n.faderDb : space::linToDb (std::max (n.peakL, n.peakR));
-        const float target = space::dbToNorm (n.levelDb);
-        float& sm = smooth[(size_t) i];
-        sm += (target - sm) * (target > sm ? 0.6f : 0.12f);
-        n.lvl = sm;
-
-        auto& tr = trails[(size_t) i];
-        if (tr.empty() || std::abs (tr.back().x - n.pos.x) + std::abs (tr.back().y - n.pos.y) + std::abs (tr.back().z - n.pos.z) > 0.01f)
-        {
-            tr.push_back (n.pos);
-            if (tr.size() > 48)
-                tr.erase (tr.begin());
-        }
-
-        nodes.push_back (std::move (n));
+        // world: x = pan, y = frequency (bottom = low), z = +front (focused) .. -back (diffuse)
+        b.pos = { b.pan * 0.94f, (b.y01 * 2.0f - 1.0f) * 0.94f, (b.coh * 2.0f - 1.0f) * 0.94f };
+        maxN = std::max (maxN, b.n);
     }
 
-    if (selectedSlot >= 0 && findNode (selectedSlot) == nullptr)
-        selectedSlot = -1;
-}
+    peakSeen = maxN;
 
-SpaceView::Node* SpaceView::findNode (int slot) noexcept
-{
-    for (auto& n : nodes)
-        if (n.slot == slot)
-            return &n;
-    return nullptr;
-}
-
-bool SpaceView::canMove (int slot) const
-{
-    return proc.isHub() || slot == proc.getSelfSlotIndex();
+    if ((++tick & 1) == 0)
+    {
+        history[(size_t) histHead] = bands;
+        histHead = (histHead + 1) % historyLen;
+        histCount = std::min (histCount + 1, historyLen);
+    }
 }
 
 //==============================================================================
@@ -176,14 +155,14 @@ void SpaceView::computePanels()
 
     switch (viewMode)
     {
-        case ViewMode::top:         panels[0] = { b, &camTop, 0 };   break;
-        case ViewMode::front:       panels[0] = { b, &camFront, 1 }; break;
+        case ViewMode::front:       panels[0] = { b, &camFront, 0 }; break;
+        case ViewMode::top:         panels[0] = { b, &camTop, 1 };   break;
         case ViewMode::perspective: panels[0] = { b, &cam3D, 2 };    break;
         case ViewMode::split:
         {
             auto left = b.removeFromLeft (b.getWidth() * 0.5f - 3.0f);
             b.removeFromLeft (6.0f);
-            panels[0] = { left, &camTop, 0 };
+            panels[0] = { left, &camFront, 0 };
             panels[1] = { b, &cam3D, 2 };
             numPanels = 2;
             break;
@@ -199,6 +178,23 @@ int SpaceView::panelAt (juce::Point<float> pos) const noexcept
     return -1;
 }
 
+int SpaceView::bandAt (juce::Point<float> pos) const noexcept
+{
+    int best = -1;
+    float bestDist = 1.0e9f;
+
+    for (const auto& h : hits)
+    {
+        const float d = h.centre.getDistanceFrom (pos);
+        if (d <= h.radius + 10.0f && d < bestDist)
+        {
+            best = h.band;
+            bestDist = d;
+        }
+    }
+    return best;
+}
+
 //==============================================================================
 void SpaceView::paint (juce::Graphics& g)
 {
@@ -210,16 +206,36 @@ void SpaceView::paint (juce::Graphics& g)
     for (int i = 0; i < numPanels; ++i)
         drawPanel (g, panels[i], i);
 
-    if (nodes.empty())
+    if (peakSeen < 0.03f)
     {
-        auto r = getLocalBounds().toFloat();
+        const auto r = getLocalBounds().toFloat();
         g.setColour (juce::Colours::white.withAlpha (0.55f));
         g.setFont (fontOf (14.0f, true));
-        g.drawText ("No nodes yet", r.withSizeKeepingCentre (r.getWidth(), 20.0f).translated (0.0f, 90.0f), juce::Justification::centred, false);
+        g.drawText ("Waiting for audio...", r.withSizeKeepingCentre (r.getWidth(), 20.0f).translated (0.0f, 70.0f),
+                    juce::Justification::centred, false);
         g.setColour (juce::Colours::white.withAlpha (0.35f));
         g.setFont (fontOf (12.0f));
-        g.drawText ("Insert 3D SPACE on your tracks / groups and set Mode = Node",
-                    r.withSizeKeepingCentre (r.getWidth(), 20.0f).translated (0.0f, 112.0f), juce::Justification::centred, false);
+        g.drawText ("Play your mix through this channel. If nothing shows up, raise Gain or lower Floor.",
+                    r.withSizeKeepingCentre (r.getWidth(), 20.0f).translated (0.0f, 92.0f), juce::Justification::centred, false);
+    }
+
+    if (hoverBand >= 0 && hoverBand < N)
+    {
+        const auto& b = bands[(size_t) hoverBand];
+        const juce::String t = freqString (b.freq) + "    " + panString (b.pan)
+                             + "    focus " + juce::String (juce::roundToInt (b.coh * 100.0f)) + "%";
+        const float w = 7.4f * (float) t.length() + 20.0f;
+        auto r = juce::Rectangle<float> (hoverPos.x + 14.0f, hoverPos.y - 34.0f, w, 24.0f);
+        if (r.getRight() > (float) getWidth() - 4.0f) r.setX ((float) getWidth() - 4.0f - w);
+        if (r.getY() < 4.0f) r.setY (4.0f);
+
+        g.setColour (juce::Colour (0xee141a27));
+        g.fillRoundedRectangle (r, 5.0f);
+        g.setColour (juce::Colour (0xff33d0d6).withAlpha (0.7f));
+        g.drawRoundedRectangle (r, 5.0f, 1.0f);
+        g.setColour (juce::Colours::white);
+        g.setFont (fontOf (12.0f, true));
+        g.drawText (t, r, juce::Justification::centred, false);
     }
 }
 
@@ -234,7 +250,7 @@ void SpaceView::drawPanel (juce::Graphics& g, const Panel& P, int panelIndex)
 
     g.setColour (juce::Colour (0xff0b0f17));
     g.fillRoundedRectangle (P.bounds, 8.0f);
-    g.setGradientFill (juce::ColourGradient (juce::Colour (0x2630d5ff), cx, cy,
+    g.setGradientFill (juce::ColourGradient (juce::Colour (0x2230d5ff), cx, cy,
                                              juce::Colour (0x0030d5ff), cx + S * 1.7f, cy, true));
     g.fillRoundedRectangle (P.bounds, 8.0f);
 
@@ -251,281 +267,182 @@ void SpaceView::drawPanel (juce::Graphics& g, const Panel& P, int panelIndex)
         }
     };
 
-    // plane: 0 = floor (XZ), 1 = front (XY), 2 = side (ZY)
-    auto circle3 = [&] (int plane, float r, float alpha, float thick)
-    {
-        juce::Path path;
-        bool started = false;
-        for (int i = 0; i <= 96; ++i)
-        {
-            const float a = kTwoPi * (float) i / 96.0f;
-            const float s = r * std::sin (a), c = r * std::cos (a);
-            const Vec3 w = plane == 0 ? Vec3 { s, 0.0f, c } : (plane == 1 ? Vec3 { s, c, 0.0f } : Vec3 { 0.0f, s, c });
-            const auto p = proj (w);
-            if (! p.ok) { started = false; continue; }
-            if (! started) { path.startNewSubPath (p.x, p.y); started = true; }
-            else path.lineTo (p.x, p.y);
-        }
-        g.setColour (lineCol.withAlpha (alpha));
-        g.strokePath (path, juce::PathStrokeType (thick));
-    };
-
-    auto tag3 = [&] (const juce::String& t, Vec3 w, float alpha)
+    auto label3 = [&] (const juce::String& t, Vec3 w, float alpha, juce::Justification j)
     {
         const auto p = proj (w);
-        if (p.ok)
-            drawTag (g, t, p.x, p.y - 6.0f * ui, 11.0f * ui, juce::Colour (0xffa9bdd6).withAlpha (alpha));
+        if (p.ok && showLabels)
+            drawLabel (g, t, p.x, p.y, 11.0f * ui, juce::Colour (0xffa9bdd6).withAlpha (alpha), j);
     };
 
-    // ---- grid -----------------------------------------------------------------------------
-    if (P.kind == 1)    // front view: rings in the XY plane, like a target
-    {
-        for (float r : { 0.25f, 0.5f, 0.75f })
-            circle3 (1, r, 0.10f, 1.0f);
-        circle3 (1, 1.0f, 0.35f, 1.2f);
-        line3 ({ -1, 0, 0 }, { 1, 0, 0 }, 0.18f, 1.0f);
-        line3 ({ 0, -1, 0 }, { 0, 1, 0 }, 0.18f, 1.0f);
-        tag3 ("L", { -1.15f, 0, 0 }, 0.7f);
-        tag3 ("R", { 1.15f, 0, 0 }, 0.7f);
-        tag3 ("UP", { 0, 1.12f, 0 }, 0.7f);
-        tag3 ("DOWN", { 0, -1.22f, 0 }, 0.7f);
-    }
-    else
-    {
-        for (float r : { 0.25f, 0.5f, 0.75f })
-            circle3 (0, r, 0.10f, 1.0f);
-        circle3 (0, 1.0f, 0.35f, 1.2f);
+    const float ticks[] = { 50.0f, 100.0f, 200.0f, 500.0f, 1000.0f, 2000.0f, 5000.0f, 10000.0f };
+    auto tickY = [] (float f) { return (space::freqToY01 (f) * 2.0f - 1.0f) * 0.94f; };
+    auto isMajor = [] (float f) { return f == 100.0f || f == 1000.0f || f == 10000.0f; };
 
-        for (int k = 0; k < 12; ++k)
+    // ---- grid -------------------------------------------------------------------------------
+    if (P.kind == 0)        // front: pan x frequency
+    {
+        for (float x : { -1.0f, -0.5f, 0.0f, 0.5f, 1.0f })
+            line3 ({ x, -1.0f, 0.0f }, { x, 1.0f, 0.0f }, (x == 0.0f || std::abs (x) == 1.0f) ? 0.28f : 0.09f, 1.0f);
+
+        line3 ({ -1.0f, -1.0f, 0.0f }, { 1.0f, -1.0f, 0.0f }, 0.28f, 1.0f);
+        line3 ({ -1.0f,  1.0f, 0.0f }, { 1.0f,  1.0f, 0.0f }, 0.28f, 1.0f);
+
+        for (float f : ticks)
         {
-            const float a = space::deg2rad (30.0f * (float) k);
-            line3 ({ 0, 0, 0 }, { std::sin (a), 0, std::cos (a) }, k % 3 == 0 ? 0.18f : 0.07f, 1.0f);
+            line3 ({ -1.0f, tickY (f), 0.0f }, { 1.0f, tickY (f), 0.0f }, isMajor (f) ? 0.20f : 0.07f, 1.0f);
+            if (isMajor (f))
+                label3 (freqString (f), { -0.985f, tickY (f) + 0.045f, 0.0f }, 0.75f, juce::Justification::left);
         }
-
-        if (P.kind == 2)
-        {
-            circle3 (1, 1.0f, 0.14f, 1.0f);
-            circle3 (2, 1.0f, 0.14f, 1.0f);
-            line3 ({ 0, -1, 0 }, { 0, 1, 0 }, 0.12f, 1.0f);
-            tag3 ("UP", { 0, 1.12f, 0 }, 0.6f);
-        }
-
-        tag3 ("FRONT", { 0, 0, 1.17f }, 0.8f);
-        tag3 ("BACK",  { 0, 0, -1.17f }, 0.6f);
-        tag3 ("L", { -1.12f, 0, 0 }, 0.7f);
-        tag3 ("R", {  1.12f, 0, 0 }, 0.7f);
+        label3 ("L", { -0.97f, -0.93f, 0.0f }, 0.8f, juce::Justification::left);
+        label3 ("R", {  0.97f, -0.93f, 0.0f }, 0.8f, juce::Justification::right);
+        label3 ("HIGH", { 0.0f, 0.95f, 0.0f }, 0.45f, juce::Justification::centred);
+        label3 ("LOW",  { 0.0f, -0.95f, 0.0f }, 0.45f, juce::Justification::centred);
     }
-
-    // ---- listener ---------------------------------------------------------------------------
+    else if (P.kind == 1)   // top: pan x depth
     {
-        const auto o = proj ({ 0, 0, 0 });
-        const auto f = proj ({ 0, 0, 0.22f });
-        if (o.ok)
-        {
-            g.setColour (juce::Colours::white.withAlpha (0.85f));
-            if (f.ok)
+        for (float x : { -1.0f, -0.5f, 0.0f, 0.5f, 1.0f })
+            line3 ({ x, 0.0f, -1.0f }, { x, 0.0f, 1.0f }, (x == 0.0f || std::abs (x) == 1.0f) ? 0.28f : 0.09f, 1.0f);
+        for (float z : { -1.0f, -0.5f, 0.0f, 0.5f, 1.0f })
+            line3 ({ -1.0f, 0.0f, z }, { 1.0f, 0.0f, z }, (z == 0.0f || std::abs (z) == 1.0f) ? 0.28f : 0.09f, 1.0f);
+
+        label3 ("FOCUSED  (front)", { 0.0f, 0.0f, 0.93f }, 0.7f, juce::Justification::centred);
+        label3 ("DIFFUSE  (back)",  { 0.0f, 0.0f, -0.93f }, 0.7f, juce::Justification::centred);
+        label3 ("L", { -0.97f, 0.0f, 0.0f }, 0.8f, juce::Justification::left);
+        label3 ("R", {  0.97f, 0.0f, 0.0f }, 0.8f, juce::Justification::right);
+    }
+    else                    // 3D box
+    {
+        for (float a : { -1.0f, 1.0f })
+            for (float b : { -1.0f, 1.0f })
             {
-                const float dx = f.x - o.x, dy = f.y - o.y, len = std::sqrt (dx * dx + dy * dy);
-                if (len > 4.0f)
-                {
-                    const float ux = dx / len, uy = dy / len, hs = 7.0f * ui;
-                    g.drawLine (o.x, o.y, f.x, f.y, 2.0f);
-                    juce::Path head;
-                    head.addTriangle (f.x + ux * hs, f.y + uy * hs,
-                                      f.x - ux * hs * 0.2f - uy * hs * 0.7f, f.y - uy * hs * 0.2f + ux * hs * 0.7f,
-                                      f.x - ux * hs * 0.2f + uy * hs * 0.7f, f.y - uy * hs * 0.2f - ux * hs * 0.7f);
-                    g.fillPath (head);
-                }
+                line3 ({ a, -1.0f, b }, { a, 1.0f, b }, 0.20f, 1.0f);   // vertical edges
+                line3 ({ -1.0f, a, b }, { 1.0f, a, b }, 0.20f, 1.0f);   // along x
+                line3 ({ a, b, -1.0f }, { a, b, 1.0f }, 0.20f, 1.0f);   // along z
             }
-            g.fillEllipse (o.x - 5.0f * ui, o.y - 5.0f * ui, 10.0f * ui, 10.0f * ui);
-            g.drawEllipse (o.x - 9.0f * ui, o.y - 9.0f * ui, 18.0f * ui, 18.0f * ui, 1.2f);
+        for (float t : { -0.5f, 0.0f, 0.5f })
+        {
+            line3 ({ t, -1.0f, -1.0f }, { t, -1.0f, 1.0f }, t == 0.0f ? 0.16f : 0.07f, 1.0f);
+            line3 ({ -1.0f, -1.0f, t }, { 1.0f, -1.0f, t }, t == 0.0f ? 0.16f : 0.07f, 1.0f);
+        }
+        for (float f : ticks)
+            if (isMajor (f))
+            {
+                line3 ({ -1.0f, tickY (f), -1.0f }, { 1.0f, tickY (f), -1.0f }, 0.09f, 1.0f);
+                label3 (freqString (f), { -1.04f, tickY (f), -1.04f }, 0.7f, juce::Justification::right);
+            }
+
+        label3 ("L", { -1.12f, -1.0f, 0.0f }, 0.8f, juce::Justification::centred);
+        label3 ("R", {  1.12f, -1.0f, 0.0f }, 0.8f, juce::Justification::centred);
+        label3 ("FOCUSED", { 0.0f, -1.0f,  1.14f }, 0.7f, juce::Justification::centred);
+        label3 ("DIFFUSE", { 0.0f, -1.0f, -1.14f }, 0.7f, juce::Justification::centred);
+        label3 ("HIGH", { 0.0f,  1.1f, 0.0f }, 0.5f, juce::Justification::centred);
+    }
+
+    // ---- trails (recent history, faint) -----------------------------------------------------
+    if (showTrails && histCount > 1)
+    {
+        for (int k = 0; k < histCount - 1; ++k)
+        {
+            const int idx = (histHead - histCount + k + historyLen * 2) % historyLen;
+            const float age = (float) (k + 1) / (float) histCount;   // 0 = oldest, 1 = newest
+            const auto& frame = history[(size_t) idx];
+
+            for (int i = 0; i < N; ++i)
+            {
+                const auto& b = frame[(size_t) i];
+                if (b.n < 0.05f)
+                    continue;
+                const auto p = proj (b.pos);
+                if (! p.ok)
+                    continue;
+
+                const float r = (1.5f + 4.0f * b.n) * ui * (P.cam->ortho ? 1.0f : p.scale);
+                g.setColour (bandColour (colorMode, b.y01, b.coh, b.corr).withAlpha (0.10f * age * b.n));
+                g.fillEllipse (p.x - r, p.y - r, r * 2.0f, r * 2.0f);
+            }
         }
     }
 
-    // ---- nodes ------------------------------------------------------------------------------
-    struct Item { const Node* n; space::Projected p, fp; };
+    // ---- current frame ----------------------------------------------------------------------
+    struct Item { int band; space::Projected p; };
     std::vector<Item> items;
-    items.reserve (nodes.size());
+    items.reserve ((size_t) N);
 
-    for (const auto& n : nodes)
-        if (n.visible)
-            items.push_back ({ &n, proj (n.pos), proj ({ n.pos.x, 0.0f, n.pos.z }) });
+    for (int i = 0; i < N; ++i)
+        if (bands[(size_t) i].n >= 0.03f)
+            items.push_back ({ i, proj (bands[(size_t) i].pos) });
+
+    // spine: a line that threads the bands from low to high, so the shape of the mix is easy to read
+    if (showSpine)
+    {
+        for (size_t k = 1; k < items.size(); ++k)
+        {
+            const auto& a = items[k - 1];
+            const auto& b = items[k];
+            if (! a.p.ok || ! b.p.ok || b.band != a.band + 1)
+                continue;
+
+            const auto& ba = bands[(size_t) a.band];
+            const auto& bb = bands[(size_t) b.band];
+            g.setColour (bandColour (colorMode, bb.y01, bb.coh, bb.corr).withAlpha (0.12f + 0.5f * std::min (ba.n, bb.n)));
+            g.drawLine (a.p.x, a.p.y, b.p.x, b.p.y, 1.0f + 1.6f * std::min (ba.n, bb.n));
+        }
+    }
 
     std::sort (items.begin(), items.end(), [] (const Item& a, const Item& b) { return a.p.depth > b.p.depth; });
 
-    // underlay: trails, links, drop lines
     for (const auto& it : items)
     {
-        if (! it.p.ok) continue;
-        const Node& n = *it.n;
-        const juce::Colour base = n.muted ? juce::Colour (0xff7b8494) : space::groupColour (n.group);
+        if (! it.p.ok)
+            continue;
 
-        if (showTrails)
-        {
-            const auto& tr = trails[(size_t) n.slot];
-            if (tr.size() > 1)
-            {
-                juce::Path path;
-                bool started = false;
-                for (const auto& w : tr)
-                {
-                    const auto p = proj (w);
-                    if (! p.ok) continue;
-                    if (! started) { path.startNewSubPath (p.x, p.y); started = true; }
-                    else path.lineTo (p.x, p.y);
-                }
-                g.setColour (base.withAlpha (0.28f));
-                g.strokePath (path, juce::PathStrokeType (1.4f));
-            }
-        }
-
-        if (showLinks)
-        {
-            const auto o = proj ({ 0, 0, 0 });
-            if (o.ok)
-            {
-                g.setColour (base.withAlpha (0.05f + 0.35f * n.lvl));
-                g.drawLine (o.x, o.y, it.p.x, it.p.y, 1.0f + 2.0f * n.lvl);
-            }
-        }
-
-        if (P.kind != 0 && it.fp.ok && std::abs (n.pos.y) > 0.01f)
-        {
-            const float dashes[] = { 3.0f, 3.0f };
-            g.setColour (base.withAlpha (0.35f));
-            g.drawDashedLine (juce::Line<float> (it.p.x, it.p.y, it.fp.x, it.fp.y), dashes, 2, 1.0f);
-
-            if (P.kind == 2)
-            {
-                g.setColour (juce::Colours::black.withAlpha (0.35f));
-                const float r = 7.0f * ui * it.fp.scale;
-                g.fillEllipse (it.fp.x - r, it.fp.y - r * 0.45f, r * 2.0f, r * 0.9f);
-            }
-        }
-    }
-
-    // spheres + labels
-    for (const auto& it : items)
-    {
-        if (! it.p.ok) continue;
-        const Node& n = *it.n;
-
-        const float lvl   = n.lvl;
-        const juce::Colour base = n.muted ? juce::Colour (0xff7b8494) : space::groupColour (n.group);
-        const float alpha = n.muted ? 0.55f : 1.0f;
+        const BandPoint& b = bands[(size_t) it.band];
+        const juce::Colour base = bandColour (colorMode, b.y01, b.coh, b.corr);
         const float persp = P.cam->ortho ? 1.0f : it.p.scale;
-        const float rad   = (6.5f + 11.0f * lvl) * ui * persp;
+        const float rad = (3.0f + 15.0f * std::pow (b.n, 1.1f)) * ui * persp;
         const float x = it.p.x, y = it.p.y;
 
-        g.setColour (base.withAlpha (alpha * (0.08f + 0.22f * lvl)));
-        g.fillEllipse (x - rad * 2.0f, y - rad * 2.0f, rad * 4.0f, rad * 4.0f);
+        g.setColour (base.withAlpha (0.05f + 0.20f * b.n));
+        g.fillEllipse (x - rad * 2.1f, y - rad * 2.1f, rad * 4.2f, rad * 4.2f);
 
-        g.setGradientFill (juce::ColourGradient (base.brighter (0.8f).withAlpha (alpha), x - rad * 0.4f, y - rad * 0.45f,
-                                                 base.darker (0.7f).withAlpha (alpha),  x + rad * 0.7f, y + rad * 0.8f, true));
+        g.setGradientFill (juce::ColourGradient (base.brighter (0.7f).withAlpha (0.55f + 0.45f * b.n), x - rad * 0.4f, y - rad * 0.45f,
+                                                 base.darker (0.6f).withAlpha (0.55f + 0.45f * b.n),   x + rad * 0.7f, y + rad * 0.8f, true));
         g.fillEllipse (x - rad, y - rad, rad * 2.0f, rad * 2.0f);
 
-        if (lvl > 0.01f)
-        {
-            juce::Path arc;
-            const float ar = rad + 4.0f * ui;
-            arc.addCentredArc (x, y, ar, ar, 0.0f, 0.0f, kTwoPi * lvl, true);
-            g.setColour (base.brighter (0.3f).withAlpha (0.9f * alpha));
-            g.strokePath (arc, juce::PathStrokeType (2.0f * ui));
-        }
-
-        if (n.slot == selectedSlot)
+        if (it.band == hoverBand)
         {
             g.setColour (juce::Colours::white.withAlpha (0.9f));
-            g.drawEllipse (x - rad - 8.0f * ui, y - rad - 8.0f * ui, (rad + 8.0f * ui) * 2.0f, (rad + 8.0f * ui) * 2.0f, 1.5f);
+            g.drawEllipse (x - rad - 4.0f, y - rad - 4.0f, (rad + 4.0f) * 2.0f, (rad + 4.0f) * 2.0f, 1.5f);
         }
 
-        if (n.isSelf)
-        {
-            const float dashes[] = { 4.0f, 3.0f };
-            juce::Path ring;
-            ring.addEllipse (x - rad - 13.0f * ui, y - rad - 13.0f * ui, (rad + 13.0f * ui) * 2.0f, (rad + 13.0f * ui) * 2.0f);
-            juce::Path dashed;
-            juce::PathStrokeType (1.2f).createDashedStroke (dashed, ring, dashes, 2);
-            g.setColour (juce::Colour (0xff33d0d6).withAlpha (0.9f));
-            g.fillPath (dashed);
-        }
-
-        float ty = y + rad + 6.0f * ui;
-        if (showLabels)
-        {
-            drawTag (g, n.isSelf ? n.name + "  (this)" : n.name, x, ty, 11.5f * ui, juce::Colours::white.withAlpha (0.92f * alpha), true);
-            ty += 14.0f * ui;
-        }
-        if (showLevels)
-        {
-            juce::String t = dbString (n.levelDb);
-            if (P.kind == 0 && std::abs (n.el) >= 1.0f)
-                t += "   el " + juce::String (juce::roundToInt (n.el)) + juce::String::charToString ((juce::juce_wchar) 0x00b0);
-            drawTag (g, t, x, ty, 10.5f * ui, base.brighter (0.4f).withAlpha (0.85f * alpha));
-        }
-
-        hits.push_back ({ n.slot, panelIndex, { x, y }, rad });
+        hits.push_back ({ it.band, panelIndex, { x, y }, rad });
     }
 
     // ---- HUD --------------------------------------------------------------------------------
     g.setColour (juce::Colours::white.withAlpha (0.45f));
     g.setFont (fontOf (11.0f, true));
-    const char* title = P.kind == 0 ? "2D  TOP VIEW" : (P.kind == 1 ? "2D  FRONT VIEW" : "3D  VIEW");
+    const char* title = P.kind == 0 ? "2D  FRONT  -  pan x frequency"
+                                    : (P.kind == 1 ? "2D  TOP  -  pan x depth" : "3D  VIEW");
     g.drawText (title, P.bounds.reduced (12.0f, 8.0f), juce::Justification::topLeft, false);
 
-    g.setColour (juce::Colours::white.withAlpha (0.28f));
-    g.setFont (fontOf (10.5f));
-    juce::String hint = proc.isHub() ? "drag a node to move it   |   shift+drag: height   |   wheel: zoom"
-                                     : "drag your node (dashed ring)   |   shift+drag: height   |   wheel: zoom";
-    if (P.kind == 2) hint += "   |   drag empty space: orbit";
-    g.drawText (hint, P.bounds.reduced (12.0f, 8.0f), juce::Justification::bottomLeft, false);
+    if (P.kind == 2)
+    {
+        g.setColour (juce::Colours::white.withAlpha (0.28f));
+        g.setFont (fontOf (10.5f));
+        g.drawText ("drag: orbit   |   wheel: zoom   |   double click: reset", P.bounds.reduced (12.0f, 8.0f),
+                    juce::Justification::bottomLeft, false);
+    }
 }
 
 //==============================================================================
 void SpaceView::mouseDown (const juce::MouseEvent& e)
 {
     computePanels();
-    dragSlot = -1;
-    orbiting = false;
     activePanel = panelAt (e.position);
+    orbiting = activePanel >= 0 && panels[activePanel].kind == 2;
 
-    if (activePanel < 0)
-        return;
-
-    int best = -1;
-    float bestDist = 1.0e9f;
-
-    for (const auto& h : hits)
+    if (orbiting)
     {
-        if (h.panel != activePanel)
-            continue;
-        const float d = h.centre.getDistanceFrom (e.position);
-        if (d <= h.radius + 8.0f && d < bestDist)
-        {
-            best = h.slot;
-            bestDist = d;
-        }
-    }
-
-    selectedSlot = best;
-
-    if (best >= 0)
-    {
-        if (canMove (best))
-            if (auto* n = findNode (best))
-            {
-                dragSlot = best;
-                dragStartPos = n->pos;
-                dragStartMouse = e.position;
-                dragVertical = e.mods.isShiftDown();
-                dragAz = n->az;
-                dragEl = n->el;
-                dragDist = n->dist;
-            }
-    }
-    else if (panels[activePanel].kind == 2)
-    {
-        orbiting = true;
         orbitStartYaw = cam3D.yaw;
         orbitStartElev = cam3D.elev;
     }
@@ -533,36 +450,7 @@ void SpaceView::mouseDown (const juce::MouseEvent& e)
 
 void SpaceView::mouseDrag (const juce::MouseEvent& e)
 {
-    if (activePanel < 0 || activePanel >= numPanels)
-        return;
-
-    const Panel& P = panels[activePanel];
-
-    if (dragSlot >= 0)
-    {
-        Vec3 np = dragStartPos;
-        const float S = std::max (1.0f, P.scale());
-
-        if (dragVertical)
-        {
-            np.y = juce::jlimit (-1.0f, 1.0f, dragStartPos.y - (e.position.y - dragStartMouse.y) / S);
-        }
-        else
-        {
-            const bool ok = (P.kind == 1)
-                ? space::rayToPlane (*P.cam, S, P.cx(), P.cy(), e.position.x, e.position.y, 2, dragStartPos.z, np)
-                : space::rayToPlane (*P.cam, S, P.cx(), P.cy(), e.position.x, e.position.y, 1, dragStartPos.y, np);
-            if (! ok)
-                return;
-        }
-
-        const auto sph = space::toSpherical (np, dragAz);
-        dragAz = sph.az;
-        dragEl = sph.el;
-        dragDist = sph.dist;
-        proc.requestMove (dragSlot, dragAz, dragEl, dragDist);
-    }
-    else if (orbiting)
+    if (orbiting)
     {
         const auto d = e.getOffsetFromDragStart();
         cam3D.yaw  = orbitStartYaw + (float) d.x * 0.01f;
@@ -574,9 +462,18 @@ void SpaceView::mouseUp (const juce::MouseEvent&)
 {
     if (orbiting)
         saveCameras();
-
-    dragSlot = -1;
     orbiting = false;
+}
+
+void SpaceView::mouseMove (const juce::MouseEvent& e)
+{
+    hoverPos = e.position;
+    hoverBand = bandAt (e.position);
+}
+
+void SpaceView::mouseExit (const juce::MouseEvent&)
+{
+    hoverBand = -1;
 }
 
 void SpaceView::mouseDoubleClick (const juce::MouseEvent& e)
@@ -586,11 +483,7 @@ void SpaceView::mouseDoubleClick (const juce::MouseEvent& e)
     if (pi < 0)
         return;
 
-    for (const auto& h : hits)
-        if (h.panel == pi && h.centre.getDistanceFrom (e.position) <= h.radius + 8.0f)
-            return;
-
-    if (panels[pi].kind == 2) { cam3D.yaw = 0.55f; cam3D.elev = 0.5f; }
+    if (panels[pi].kind == 2) { cam3D.yaw = 0.6f; cam3D.elev = 0.45f; }
     panels[pi].cam->zoom = 1.0f;
     saveCameras();
 }

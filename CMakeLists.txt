@@ -40,15 +40,14 @@ juce_add_plugin(ThreeDSpace
     IS_SYNTH                    FALSE
     NEEDS_MIDI_INPUT            FALSE
     NEEDS_MIDI_OUTPUT           FALSE
-    VST3_CATEGORIES             Fx Spatial Analyzer
+    VST3_CATEGORIES             Fx Analyzer Spatial
     AU_MAIN_TYPE                kAudioUnitType_Effect
     COPY_PLUGIN_AFTER_BUILD     ${COPY_AFTER_BUILD})
 
 target_sources(ThreeDSpace PRIVATE
     Source/PluginProcessor.cpp
     Source/PluginEditor.cpp
-    Source/SpaceView.cpp
-    Source/SharedRegistry.cpp)
+    Source/SpaceView.cpp)
 
 target_compile_definitions(ThreeDSpace PUBLIC
     JUCE_WEB_BROWSER=0
@@ -64,6 +63,8 @@ target_link_libraries(ThreeDSpace
         juce::juce_recommended_lto_flags
         juce::juce_recommended_warning_flags)
 
-# Optional: unit tests for the pure math (no JUCE needed)
+# Optional: unit tests for the pure math / analysis code (no JUCE needed)
 add_executable(test_math EXCLUDE_FROM_ALL tests/test_math.cpp)
 target_include_directories(test_math PRIVATE Source)
+add_executable(test_analyzer EXCLUDE_FROM_ALL tests/test_analyzer.cpp)
+target_include_directories(test_analyzer PRIVATE Source)
