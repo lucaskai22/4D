@@ -1,0 +1,47 @@
+name: Build 3D SPACE
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            name: Windows
+          - os: macos-latest
+            name: macOS
+
+    runs-on: ${{ matrix.os }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure
+        run: cmake -B build -DCMAKE_BUILD_TYPE=Release -DCOPY_AFTER_BUILD=OFF
+
+      - name: Build
+        run: cmake --build build --config Release --parallel
+
+      - name: Collect VST3 (Windows)
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          mkdir -p dist
+          cp -r "build/ThreeDSpace_artefacts/Release/VST3/3D SPACE.vst3" dist/
+
+      - name: Collect and sign VST3 (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          mkdir -p dist
+          cp -R "build/ThreeDSpace_artefacts/Release/VST3/3D SPACE.vst3" dist/
+          codesign --force --deep -s - "dist/3D SPACE.vst3"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: 3D-SPACE-${{ matrix.name }}-VST3
+          path: dist
